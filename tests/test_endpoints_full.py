@@ -142,9 +142,18 @@ async def test_outbox_worker_and_dlq_replay():
         token = (await ac.post("/api/v1/users/register", json={"tenant_id": "tenant_outbox_1"})).json()["api_token"]
         headers = {"X-API-Key": token}
 
-        # Seed a DLQ item for tenant_outbox_1
+        # Seed parent EventModel + DLQ item for tenant_outbox_1 (Postgres enforces FK on outbox_events.event_id)
         dlq_id = f"dlq_{uuid.uuid4().hex[:12]}"
         async with AsyncSessionLocal() as db:
+            db.add(
+                EventModel(
+                    id="evt_old",
+                    tenant_id="tenant_outbox_1",
+                    event_type="order.paid",
+                    payload={"event_id": "evt_old"},
+                    status="ingested",
+                )
+            )
             db.add(
                 DeadLetterQueueModel(
                     id=dlq_id,
