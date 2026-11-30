@@ -12,7 +12,17 @@ import uuid
 router = APIRouter(prefix="/api-keys", tags=["Security"])
 
 @router.post("/", response_model=APIKeyResponse, status_code=status.HTTP_201_CREATED)
-async def create_api_key(api_key: APIKeyCreate, db: AsyncSession = Depends(get_db)):
+async def create_api_key(
+    api_key: APIKeyCreate,
+    db: AsyncSession = Depends(get_db),
+    tenant_id: str = Depends(verify_api_key),
+):
+    if api_key.tenant_id != tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot create API key for another tenant",
+        )
+
     # Generate a unique API key and its hash
     data_dict = generate_key()
     raw_key = data_dict["raw_key"]
@@ -23,7 +33,7 @@ async def create_api_key(api_key: APIKeyCreate, db: AsyncSession = Depends(get_d
     # Create a new APIKeyModel instance
     new_api_key = APIKeyModel(
         id=id,
-        tenant_id=api_key.tenant_id,
+        tenant_id=tenant_id,
         key_hash=key_hash,
         key_prefix=safe_prefix,
         is_active=True

@@ -13,12 +13,18 @@ from app.middleware.auth import verify_api_key
 from app.database import get_db
 from app.models.event import WebhookEndpointModel
 from app.schemas.event import WebhookCreate, WebhookResponse
+from app.services.webhook_dispatcher import validate_webhook_url
 
 router = APIRouter(prefix="/webhooks", tags=["Webhooks"])
 
 @router.post("", response_model=WebhookResponse, status_code=status.HTTP_201_CREATED)
 async def register_webhook(wh_in: WebhookCreate, db: AsyncSession = Depends(get_db), 
                            tenant_id: str = Depends(verify_api_key)):
+    try:
+        validate_webhook_url(wh_in.target_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
     existing_stmt = select(WebhookEndpointModel).where(
         WebhookEndpointModel.tenant_id == tenant_id,
         WebhookEndpointModel.target_url == wh_in.target_url,

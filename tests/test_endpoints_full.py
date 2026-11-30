@@ -1,14 +1,22 @@
+import asyncio
 import datetime
 import json
+import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import select
 
 from app.database import AsyncSessionLocal
-from app.main import _ensure_idempotency_expires_at, app
-from app.models.event import IdempotencyRecordModel
+from app.main import app
+from app.models.event import (
+    DeadLetterQueueModel,
+    EventModel,
+    IdempotencyRecordModel,
+    OutboxEventModel,
+)
+from app.services.outbox_worker import process_outbox_batch
 
 
 @pytest.mark.asyncio
@@ -23,15 +31,12 @@ async def test_users_register_me_and_delete():
         assert me.status_code == 200
         assert me.json()["tenant_id"] == "tenant_usr_1"
 
-        # Missing key on delete -> 401
         del_missing = await ac.delete("/api/v1/users/delete")
         assert del_missing.status_code == 401
 
-        # Unknown key on delete -> 404
         del_unknown = await ac.delete("/api/v1/users/delete", headers={"X-API-Key": "ps_alive_unknown"})
         assert del_unknown.status_code == 404
 
-        # Valid delete -> 202 and token is deactivated
         del_ok = await ac.delete("/api/v1/users/delete", headers={"X-API-Key": token})
         assert del_ok.status_code == 202
         assert del_ok.json()["is_active"] is False
@@ -41,96 +46,137 @@ async def test_users_register_me_and_delete():
 
 
 @pytest.mark.asyncio
-async def test_list_api_keys_and_webhooks_crud():
+async def test_list_api_keys_and_webhooks_crud_and_ssrf():
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
-        k_res = await ac.post("/api/v1/api-keys/", json={"tenant_id": "tenant_wh_1", "name": "Key 1"})
-        assert k_res.status_code == 201
-        raw_key = k_res.json()["raw_key"]
-        headers = {"X-API-Key": raw_key}
+        reg = await ac.post("/api/v1/users/register", json={"tenant_id": "tenant_wh_1"})
+        assert reg.status_code == 201
+        headers = {"X-API-Key": reg.json()["api_token"]}
 
-        # List API keys
         list_keys = await ac.get("/api/v1/api-keys/", headers=headers)
         assert list_keys.status_code == 200
         assert len(list_keys.json()) >= 1
         assert "raw_key" not in list_keys.json()[0]
 
-        # Register webhook
-        wh_payload = {"tenant_id": "tenant_wh_1", "target_url": "https://example.com/hook1", "secret": "s1"}
-        wh1 = await ac.post("/api/v1/webhooks", json=wh_payload, headers=headers)
-        assert wh1.status_code == 201
+        # SSRF blocked on registration -> 400
+        ssrf_res = await ac.post(
+            "/api/v1/webhooks",
+            json={"tenant_id": "tenant_wh_1", "target_url": "http://127.0.0.1:8000/steal", "secret": "s1"},
+            headers=headers,
+        )
+        assert ssrf_res.status_code == 400
 
-        # Duplicate webhook URL -> 400
-        wh_dup = await ac.post("/api/v1/webhooks", json=wh_payload, headers=headers)
-        assert wh_dup.status_code == 400
+        with patch("app.api.v1.webhooks.validate_webhook_url"):
+            wh_payload = {"tenant_id": "tenant_wh_1", "target_url": "https://example.com/hook1", "secret": "s1"}
+            wh1 = await ac.post("/api/v1/webhooks", json=wh_payload, headers=headers)
+            assert wh1.status_code == 201
 
-        # List webhooks
+            wh_dup = await ac.post("/api/v1/webhooks", json=wh_payload, headers=headers)
+            assert wh_dup.status_code == 400
+
         wh_list = await ac.get("/api/v1/webhooks", headers=headers)
         assert wh_list.status_code == 200
         assert any(w["target_url"] == "https://example.com/hook1" for w in wh_list.json())
 
 
 @pytest.mark.asyncio
-async def test_events_list_404_and_24h_idempotency_paths():
+async def test_cross_tenant_event_isolation_and_per_tenant_idempotency():
     fake_redis = MagicMock()
     fake_redis.get = AsyncMock(return_value=None)
     fake_redis.setex = AsyncMock()
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
-        k_res = await ac.post("/api/v1/api-keys/", json={"tenant_id": "tenant_evt_1", "name": "Evt Key"})
-        raw_key = k_res.json()["raw_key"]
-        headers = {"X-API-Key": raw_key}
+        t1 = (await ac.post("/api/v1/users/register", json={"tenant_id": "tenant_iso_1"})).json()["api_token"]
+        t2 = (await ac.post("/api/v1/users/register", json={"tenant_id": "tenant_iso_2"})).json()["api_token"]
 
-        # Non-existent event -> 404
-        not_found = await ac.get("/api/v1/events/evt_does_not_exist", headers=headers)
-        assert not_found.status_code == 404
-
-        # Redis cache hit returns cached response directly
-        cached_payload = {
-            "id": "evt_cached_redis",
-            "tenant_id": "tenant_evt_1",
-            "event_type": "order.paid",
-            "payload": {"amount": 10},
-            "status": "ingested",
-            "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        }
-        fake_redis.get = AsyncMock(return_value=json.dumps(cached_payload))
         with patch("app.api.v1.events.get_redis_client", return_value=fake_redis):
-            hit_res = await ac.post(
+            r1 = await ac.post(
                 "/api/v1/events",
-                json={"tenant_id": "tenant_evt_1", "event_type": "order.paid", "payload": {"amount": 10}},
-                headers={**headers, "Idempotency-Key": "idem-redis-hit"},
+                json={"tenant_id": "tenant_iso_1", "event_type": "order.paid", "payload": {"who": "t1"}},
+                headers={"X-API-Key": t1, "Idempotency-Key": "shared-idem-key"},
             )
-        assert hit_res.json()["id"] == "evt_cached_redis"
+            assert r1.status_code == 201
 
-        # Expired DB idempotency record (>24h old) does NOT block new event creation
-        past = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) - datetime.timedelta(hours=25)
+            # Second tenant using the SAME Idempotency-Key gets its OWN event, not t1's data
+            r2 = await ac.post(
+                "/api/v1/events",
+                json={"tenant_id": "tenant_iso_2", "event_type": "order.paid", "payload": {"who": "t2"}},
+                headers={"X-API-Key": t2, "Idempotency-Key": "shared-idem-key"},
+            )
+            assert r2.status_code == 201
+            assert r2.json()["id"] != r1.json()["id"]
+            assert r2.json()["tenant_id"] == "tenant_iso_2"
+
+            # Cross-tenant GET /events/{id} must return 404
+            stolen = await ac.get(f"/api/v1/events/{r1.json()['id']}", headers={"X-API-Key": t2})
+            assert stolen.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_concurrent_idempotency_is_atomic():
+    fake_redis = MagicMock()
+    fake_redis.get = AsyncMock(return_value=None)
+    fake_redis.setex = AsyncMock()
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+        token = (await ac.post("/api/v1/users/register", json={"tenant_id": "tenant_conc_1"})).json()["api_token"]
+        headers = {"X-API-Key": token, "Idempotency-Key": "concurrent-key-1"}
+        payload = {"tenant_id": "tenant_conc_1", "event_type": "order.paid", "payload": {"n": 1}}
+
+        with patch("app.api.v1.events.get_redis_client", return_value=fake_redis):
+            responses = await asyncio.gather(
+                *[ac.post("/api/v1/events", json=payload, headers=headers) for _ in range(10)]
+            )
+
+        assert all(r.status_code == 201 for r in responses)
+        ids = {r.json()["id"] for r in responses}
+        assert len(ids) == 1
+
+    async with AsyncSessionLocal() as db:
+        res = await db.execute(select(EventModel).where(EventModel.tenant_id == "tenant_conc_1"))
+        assert len(res.scalars().all()) == 1
+
+
+@pytest.mark.asyncio
+async def test_outbox_worker_and_dlq_replay():
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+        token = (await ac.post("/api/v1/users/register", json={"tenant_id": "tenant_outbox_1"})).json()["api_token"]
+        headers = {"X-API-Key": token}
+
+        # Seed a DLQ item for tenant_outbox_1
+        dlq_id = f"dlq_{uuid.uuid4().hex[:12]}"
         async with AsyncSessionLocal() as db:
             db.add(
-                IdempotencyRecordModel(
-                    key="idem-expired-key",
-                    response_code=201,
-                    response_body=json.dumps({"id": "evt_old_expired"}),
-                    created_at=past - datetime.timedelta(hours=24),
-                    expires_at=past,
+                DeadLetterQueueModel(
+                    id=dlq_id,
+                    outbox_id="out_old",
+                    event_id="evt_old",
+                    tenant_id="tenant_outbox_1",
+                    destination_url="https://example.com/hook",
+                    payload={"event_id": "evt_old"},
+                    failure_reason="HTTP 500",
+                    last_response_code=500,
                 )
             )
             await db.commit()
 
-        fake_redis.get = AsyncMock(return_value=None)
-        with patch("app.api.v1.events.get_redis_client", return_value=fake_redis):
-            # Replace expired record key by testing a fresh key & checking list_events
-            create_res = await ac.post(
-                "/api/v1/events",
-                json={"tenant_id": "tenant_evt_1", "event_type": "order.paid", "payload": {"amount": 42}},
-                headers={**headers, "Idempotency-Key": "idem-fresh-key"},
-            )
-        assert create_res.status_code == 201
-        fake_redis.setex.assert_awaited_once()
-        assert fake_redis.setex.call_args.args[1] == 86400
+        dlq_list = await ac.get("/api/v1/dlq", headers=headers)
+        assert dlq_list.status_code == 200
+        assert any(d["id"] == dlq_id for d in dlq_list.json())
 
-        list_res = await ac.get("/api/v1/events", headers=headers)
-        assert list_res.status_code == 200
-        assert any(e["id"] == create_res.json()["id"] for e in list_res.json())
+        replay = await ac.post(f"/api/v1/dlq/{dlq_id}/replay", headers=headers)
+        assert replay.status_code == 202
+        outbox_id = replay.json()["outbox_id"]
+
+        with patch("app.services.outbox_worker.send_webhook_once", new_callable=AsyncMock) as mock_send:
+            mock_send.return_value = (True, 200, "", False)
+            processed = await process_outbox_batch()
+            assert processed >= 1
+
+        async with AsyncSessionLocal() as db:
+            row = (
+                await db.execute(select(OutboxEventModel).where(OutboxEventModel.id == outbox_id))
+            ).scalar_one()
+            assert row.status == "DELIVERED"
 
 
 @pytest.mark.asyncio
@@ -155,28 +201,3 @@ async def test_health_readyz_and_metrics():
             unready = await ac.get("/readyz")
             assert unready.status_code == 503
             assert unready.json()["status"] == "not_ready"
-
-
-def test_ensure_idempotency_expires_at_helper():
-    sync_engine = create_engine("sqlite:///:memory:")
-    with sync_engine.begin() as conn:
-        conn.execute(
-            text(
-                "CREATE TABLE idempotency_records ("
-                "key VARCHAR(128) PRIMARY KEY, response_code INTEGER NOT NULL, "
-                "response_body TEXT NOT NULL, created_at DATETIME NOT NULL)"
-            )
-        )
-        conn.execute(
-            text(
-                "INSERT INTO idempotency_records (key, response_code, response_body, created_at) "
-                "VALUES ('k1', 201, '{}', '2026-11-26 00:00:00')"
-            )
-        )
-        _ensure_idempotency_expires_at(conn)
-        cols = {c["name"] for c in inspect(conn).get_columns("idempotency_records")}
-        assert "expires_at" in cols
-        row = conn.execute(text("SELECT expires_at FROM idempotency_records WHERE key='k1'")).fetchone()
-        assert row[0] is not None
-        # Calling again is a safe no-op
-        _ensure_idempotency_expires_at(conn)

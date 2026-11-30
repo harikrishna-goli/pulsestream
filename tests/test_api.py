@@ -2,6 +2,7 @@ import pytest
 from httpx import AsyncClient, ASGITransport
 from app.main import app
 
+
 @pytest.mark.asyncio
 async def test_health_and_ready():
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
@@ -13,17 +14,18 @@ async def test_health_and_ready():
         assert r_ready.status_code == 200
         assert r_ready.json()["status"] == "ready"
 
+
 @pytest.mark.asyncio
 async def test_event_ingestion_and_retrieval():
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
-        key_res = await ac.post("/api/v1/api-keys/", json={"tenant_id": "tenant_test", "name": "Test Key"})
+        key_res = await ac.post("/api/v1/users/register", json={"tenant_id": "tenant_test"})
         assert key_res.status_code == 201
-        headers = {"X-API-Key": key_res.json()["raw_key"]}
+        headers = {"X-API-Key": key_res.json()["api_token"]}
 
         payload = {
             "tenant_id": "tenant_test",
             "event_type": "user.signup",
-            "payload": {"email": "alice@example.com", "plan": "pro"}
+            "payload": {"email": "alice@example.com", "plan": "pro"},
         }
         res = await ac.post("/api/v1/events", json=payload, headers=headers)
         assert res.status_code == 201
@@ -36,23 +38,24 @@ async def test_event_ingestion_and_retrieval():
         assert get_res.status_code == 200
         assert get_res.json()["id"] == data["id"]
 
+
 @pytest.mark.asyncio
 async def test_idempotency_key_deduplication():
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
-        key_res = await ac.post("/api/v1/api-keys/", json={"tenant_id": "tenant_acme", "name": "Acme Key"})
+        key_res = await ac.post("/api/v1/users/register", json={"tenant_id": "tenant_acme"})
         assert key_res.status_code == 201
-        raw_key = key_res.json()["raw_key"]
+        raw_key = key_res.json()["api_token"]
 
         payload = {
             "tenant_id": "tenant_acme",
             "event_type": "invoice.paid",
-            "payload": {"invoice_id": "inv_999", "amount": 250.0}
+            "payload": {"invoice_id": "inv_999", "amount": 250.0},
         }
         headers = {
             "X-API-Key": raw_key,
-            "Idempotency-Key": "test-idempotency-key-12345"
+            "Idempotency-Key": "test-idempotency-key-12345",
         }
-        
+
         # 1st call -> Creates event
         res1 = await ac.post("/api/v1/events", json=payload, headers=headers)
         assert res1.status_code == 201
@@ -60,7 +63,7 @@ async def test_idempotency_key_deduplication():
 
         # 2nd call with same Idempotency-Key -> Returns identical cached response
         res2 = await ac.post("/api/v1/events", json=payload, headers=headers)
-        assert res2.status_code == 201 or res2.status_code == 200
+        assert res2.status_code in (200, 201)
         event_id_2 = res2.json()["id"]
 
         assert event_id_1 == event_id_2

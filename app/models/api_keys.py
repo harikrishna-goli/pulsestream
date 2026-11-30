@@ -5,6 +5,14 @@ from ..database import Base
 def utc_now():
     return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
+
+class TenantModel(Base):
+    __tablename__ = "tenants"
+
+    id = Column(String(64), primary_key=True)
+    created_at = Column(DateTime, default=utc_now, nullable=False)
+
+
 class APIKeyModel(Base):
     __tablename__ = "api_keys"
     

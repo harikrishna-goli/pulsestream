@@ -28,7 +28,8 @@ class WebhookEndpointModel(Base):
 class IdempotencyRecordModel(Base):
     __tablename__ = "idempotency_records"
     
-    key = Column(String(128), primary_key=True, index=True)
+    tenant_id = Column(String(64), primary_key=True, index=True, nullable=False)
+    key = Column(String(128), primary_key=True, index=True, nullable=False)
     response_code = Column(Integer, nullable=False)
     response_body = Column(Text, nullable=False)
     created_at = Column(DateTime, default=utc_now, nullable=False)

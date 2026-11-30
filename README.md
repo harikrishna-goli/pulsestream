@@ -25,7 +25,7 @@ PulseStream sits in between as an async buffer: it accepts events quickly, dedup
 
 ## Stack
 
-- **API**: Python 3.14, FastAPI, Uvicorn
+- **API**: Python 3.11, FastAPI, Uvicorn
 - **Database**: PostgreSQL via SQLAlchemy 2.0 (`asyncpg`) + Alembic
 - **Cache / Rate Limiter**: Redis (`redis.asyncio` + Lua token bucket)
 - **HTTP Client**: `httpx`

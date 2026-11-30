@@ -30,43 +30,33 @@ FR-6: Observability & Health Probing:
   - Expose `/healthz` (liveness), `/readyz` (readiness), and `/metrics` (Prometheus exposition).
 """
 
+import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
-from sqlalchemy import inspect, text
-from .config import settings
-from .database import engine, Base
-from .middleware.rate_limiter import RedisTokenBucketRateLimiter
-from .api.v1.events import router as events_router
-from .api.v1.webhooks import router as webhooks_router
-from .api.v1.health import router as health_router
-from .api.v1.api_keys import router as security_router
-from .api.v1.users import router as users_router
 
-def _ensure_idempotency_expires_at(sync_conn):
-    """Ensure idempotency_records.expires_at exists on already-created tables (e.g. Render Free)."""
-    inspector = inspect(sync_conn)
-    if not inspector.has_table("idempotency_records"):
-        return
-    cols = {col["name"] for col in inspector.get_columns("idempotency_records")}
-    if "expires_at" not in cols:
-        sync_conn.execute(text("ALTER TABLE idempotency_records ADD COLUMN expires_at TIMESTAMP"))
-        if sync_conn.dialect.name == "postgresql":
-            sync_conn.execute(
-                text("UPDATE idempotency_records SET expires_at = created_at + INTERVAL '24 hours' WHERE expires_at IS NULL")
-            )
-            sync_conn.execute(text("ALTER TABLE idempotency_records ALTER COLUMN expires_at SET NOT NULL"))
-        else:
-            sync_conn.execute(
-                text("UPDATE idempotency_records SET expires_at = datetime(created_at, '+24 hours') WHERE expires_at IS NULL")
-            )
+from .api.v1.api_keys import router as security_router
+from .api.v1.dlq import router as dlq_router
+from .api.v1.events import router as events_router
+from .api.v1.health import router as health_router
+from .api.v1.users import router as users_router
+from .api.v1.webhooks import router as webhooks_router
+from .config import settings
+from .middleware.rate_limiter import RedisTokenBucketRateLimiter
+from .services.outbox_worker import run_outbox_worker
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-        await conn.run_sync(_ensure_idempotency_expires_at)
-    yield
+    worker_task = asyncio.create_task(run_outbox_worker())
+    try:
+        yield
+    finally:
+        worker_task.cancel()
+        try:
+            await worker_task
+        except asyncio.CancelledError:
+            pass
+
 
 def create_app() -> FastAPI:
     app = FastAPI(
@@ -75,7 +65,7 @@ def create_app() -> FastAPI:
         version="0.1.0",
         docs_url="/docs",
         redoc_url="/redoc",
-        lifespan=lifespan
+        lifespan=lifespan,
     )
 
     # Middleware
@@ -84,10 +74,12 @@ def create_app() -> FastAPI:
     # Routers
     app.include_router(events_router, prefix=settings.API_V1_PREFIX)
     app.include_router(webhooks_router, prefix=settings.API_V1_PREFIX)
+    app.include_router(dlq_router, prefix=settings.API_V1_PREFIX)
     app.include_router(health_router)
     app.include_router(security_router, prefix=settings.API_V1_PREFIX)
     app.include_router(users_router, prefix=settings.API_V1_PREFIX)
 
     return app
+
 
 app = create_app()

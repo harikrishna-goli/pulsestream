@@ -8,12 +8,13 @@ FR-1.1.7: API Token Expiration and Revocation
 import uuid
 from fastapi import APIRouter, Depends, Header, HTTPException, status
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
 from app.database import get_db
 from app.middleware.auth import verify_api_key
-from app.models.api_keys import APIKeyModel
+from app.models.api_keys import APIKeyModel, TenantModel
 from app.services.security import generate_key, hash_key
 
 router = APIRouter(prefix="/users", tags=["Users"])
@@ -25,9 +26,14 @@ class UserRegisterRequest(BaseModel):
 
 @router.post("/register", status_code=status.HTTP_201_CREATED)
 async def register_user(user: UserRegisterRequest, db: AsyncSession = Depends(get_db)):
-    """Register a tenant and issue a ps_alive_ API token."""
+    """Register a unique tenant and issue its initial ps_alive_ API token."""
+    existing = await db.execute(select(TenantModel).where(TenantModel.id == user.tenant_id))
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Tenant already registered")
+
     data_dict = generate_key()
     key_id = f"key_{uuid.uuid4().hex[:16]}"
+    tenant = TenantModel(id=user.tenant_id)
     new_api_key = APIKeyModel(
         id=key_id,
         tenant_id=user.tenant_id,
@@ -35,8 +41,14 @@ async def register_user(user: UserRegisterRequest, db: AsyncSession = Depends(ge
         key_prefix=data_dict["safe_preview"],
         is_active=True,
     )
+    db.add(tenant)
     db.add(new_api_key)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Tenant already registered")
+
     return {
         "tenant_id": new_api_key.tenant_id,
         "api_token": data_dict["raw_key"],
